@@ -54,6 +54,7 @@
             cmake
             protobuf
             pkg-config
+            makeWrapper
           ];
 
           PROTOC = "${pkgs.protobuf}/bin/protoc";
@@ -85,6 +86,23 @@
           preCheck = ''
             export COPPERPOUR_STATE_DIR="$TMPDIR/copperpour-state"
             mkdir -p "$COPPERPOUR_STATE_DIR"
+          '';
+
+          # The stock KiCad library tables resolve through these variables.
+          # NixOS sets them only inside KiCad's own wrapper, so a server
+          # launched by an MCP client would otherwise see no stock symbols or
+          # footprints. Prefer the libraries of the kicad-cli on PATH, so the
+          # server embeds the same symbol versions that the user's KiCad and
+          # kicad-cli ERC compare against; fall back to this flake's libraries.
+          # Values the caller already set always win.
+          postInstall = ''
+            wrapProgram $out/bin/copperpour \
+              --run 'if [ -z "''${KICAD10_SYMBOL_DIR:-}''${KICAD10_FOOTPRINT_DIR:-}" ] && kc=$(command -v kicad-cli 2>/dev/null); then eval "$(grep -E "^export KICAD10_(SYMBOL|FOOTPRINT)_DIR=" "$(readlink -f "$kc")" 2>/dev/null)"; fi' \
+              --set-default KICAD10_SYMBOL_DIR "${pkgs.kicad.libraries.symbols}/share/kicad/symbols" \
+              --set-default KICAD10_FOOTPRINT_DIR "${pkgs.kicad.libraries.footprints}/share/kicad/footprints" \
+              --run 'export KICAD9_SYMBOL_DIR="''${KICAD9_SYMBOL_DIR:-$KICAD10_SYMBOL_DIR}"' \
+              --run 'export KICAD9_FOOTPRINT_DIR="''${KICAD9_FOOTPRINT_DIR:-$KICAD10_FOOTPRINT_DIR}"' \
+              --run 'export KICAD10_3RD_PARTY="''${KICAD10_3RD_PARTY:-$HOME/.local/share/kicad/10.0/3rdparty}"'
           '';
 
           meta.mainProgram = "copperpour";
