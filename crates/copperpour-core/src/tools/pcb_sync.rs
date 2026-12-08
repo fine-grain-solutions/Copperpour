@@ -25,16 +25,17 @@ use crate::tools::pcb_board::{attempt_ipc_write_naming, unready, BoardWrite, UNR
 use crate::tools::{BoundedList, ToolContext};
 use anyhow::Result;
 use footprints::{
-    additions_missing_pads, carries_symbol_units, kicad_10_0_7_not_carried,
+    additions_missing_pads, adds_rule_areas, carries_symbol_units, kicad_10_0_7_not_carried,
     leave_out_unconnected_pins, library_fields_not_carried, net_ties_not_carried,
     prepare_additions, prepare_replacements, replacements_that_cannot_be_built,
     symbol_units_not_carried, unsupported_features_not_carried, UnpreparedFootprint,
 };
 use live_board::{
-    acknowledged_apply_drc, acknowledged_apply_evidence, build_mutation_items, connected_zone_pads,
-    copper_net_updates, create_sync_items_in, footprint_shapes, footprints_still_on_board,
-    kicad_version, read_copper_items, references_with_open_polygons, snapshot_board,
-    updates_not_carried, verify_board_matches_what_was_sent,
+    acknowledged_apply_drc, acknowledged_apply_evidence, acknowledged_changes,
+    build_mutation_items, connected_zone_pads, copper_connected_to_acknowledged_pads,
+    copper_left_on_old_nets, copper_net_updates, create_sync_items_in, footprint_shapes,
+    footprints_still_on_board, kicad_version, read_copper_items, references_with_open_polygons,
+    snapshot_board, updates_not_carried, verify_board_matches_what_was_sent,
 };
 use netlist::{apply_saved_symbol_flags, parse_exported_netlist, saved_hierarchy_files};
 use plan::{
@@ -635,6 +636,9 @@ struct PreparedFootprint {
     /// The library's net-tie pad groups, which KiCad's API keeps from 10.0.1
     /// (#85).
     net_ties: Vec<copperpour_ipc::gen::kiapi::board::types::NetTieDefinition>,
+    /// The library's rule areas, which an addition carries as placement does
+    /// (#1244).
+    rule_areas: Vec<super::library_footprint::LibraryRuleArea>,
     /// Library footprint clauses or children that typed placement leaves out.
     unsupported: Vec<String>,
     /// The box around everything the footprint sends, footprint-local mm.
@@ -1038,6 +1042,16 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                 ));
             }
 
+            // An addition's rule areas go on the board's copper layers, as
+            // KiCad keeps them when it saves the board (#1244).
+            let copper_layers = if copper_layers == 0 && adds_rule_areas(&plan, &prepared) {
+                client
+                    .get_enabled_layers_in(snapshot.document.clone())
+                    .map_err(planning_read_error)?
+                    .copper_layer_count
+            } else {
+                copper_layers
+            };
             let (creates, updates) = build_mutation_items(
                 &plan,
                 &prepared,
@@ -1051,6 +1065,10 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             // What we are about to send, so the board can be held to it.
             let expected = footprint_shapes(creates.iter().chain(updates.iter()));
             let open_polygons = references_with_open_polygons(creates.iter().chain(updates.iter()));
+            // Before the commit, which takes each pad off the net KiCad lists
+            // its connected copper on (#1224); reported after it, and dropped
+            // if the commit fails.
+            let connected = copper_connected_to_acknowledged_pads(client, &snapshot, &plan);
             let mut update_started = false;
             let commit = client.run_commit_recovering_checked_in(snapshot.document.clone(), "Update PCB from saved schematic", |client| {
                 update_started = true;
@@ -1248,11 +1266,40 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             }
             // The commit stands whatever this finds, so a check that cannot
             // finish is reported on the applied response, never as a refusal.
+            // A note of its own when it cannot run, as `zone_pads_not_read`
+            // (#1224).
+            let connected_unchecked = |error: &anyhow::Error| conflict(
+                "connected_copper_unchecked",
+                format!(
+                    "the apply could not check which copper stayed on a reassigned pad's old \
+                     net: {error:#}"
+                ),
+                None,
+            );
             let (routed_copper, route_issue) = match observed_copper.and_then(|copper| {
                 acknowledged_apply_evidence(client, &snapshot, &plan, &copper)
+                    .map(|(routing, tracks)| (routing, tracks, copper))
             }) {
-                Ok(routing) => (Some(routing), None),
-                Err(error) => (None, Some(format!("{error:#}"))),
+                Ok((routing, tracks, copper)) => {
+                    // The tally and DRC stand whatever this finds. Without
+                    // the connected copper, the tracks on departed nets are
+                    // still named.
+                    let connected = connected.unwrap_or_else(|error| {
+                        plan.diagnostics.push(connected_unchecked(&error));
+                        acknowledged_changes(&plan)
+                    });
+                    plan.diagnostics.extend(copper_left_on_old_nets(
+                        &tracks, &copper.entries, connected, &design.net_names,
+                    ));
+                    (Some(routing), None)
+                }
+                Err(error) => {
+                    // A pad that had no net leaves no old-net copper to check.
+                    if !acknowledged_changes(&plan).is_empty() {
+                        plan.diagnostics.push(connected_unchecked(&error));
+                    }
+                    (None, Some(format!("{error:#}")))
+                }
             };
             let (drc, drc_issue) = match acknowledged_apply_drc(
                 client, &snapshot.document, &runtime, &cli, &drc_board,

@@ -1934,4 +1934,32 @@ mod tests {
         commit_command(path.path(), &outcome.inverse).expect("the inverse deletes it again");
         assert_eq!(std::fs::read_to_string(path.path()).unwrap(), SOURCE);
     }
+
+    /// Eeschema's save of a sheet with one rule area, whose only UUID is on
+    /// its polyline: see `tests/fixtures/rule_area/README.md`. Deleting the
+    /// rule area by that UUID removes exactly its block, and the inverse
+    /// restores the sheet byte for byte.
+    #[test]
+    fn kicad_rule_area_deletes_by_its_polyline_uuid() {
+        let source = include_str!("../tests/fixtures/rule_area/sparse.kicad_sch");
+        let id = ItemId::new("19fd901d-1fef-4757-84ca-8613c1908b96").expect("item id");
+        let command = SchematicCommand::delete_item(source, id, "Delete area")
+            .expect("the rule area is found by its polyline UUID");
+        let path = tempfile::NamedTempFile::new().expect("temporary file");
+        std::fs::write(path.path(), source).expect("write fixture");
+
+        let outcome = commit_command(path.path(), &command).expect("delete commits");
+        let result = std::fs::read_to_string(path.path()).expect("read result");
+        let start = source
+            .find("\t(rule_area")
+            .expect("fixture has a rule area");
+        let end =
+            start + source[start..].find("\n\t)\n").expect("rule area ends") + "\n\t)\n".len();
+        let mut expected = source.to_owned();
+        expected.replace_range(start..end, "");
+        assert_eq!(result, expected);
+
+        commit_command(path.path(), &outcome.inverse).expect("the inverse restores it");
+        assert_eq!(std::fs::read_to_string(path.path()).unwrap(), source);
+    }
 }

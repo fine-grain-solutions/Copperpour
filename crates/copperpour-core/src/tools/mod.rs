@@ -74,6 +74,8 @@ mod pcb_fastener_keepouts;
 pub(crate) mod pcb_footprint_update;
 mod pcb_item_transform;
 pub mod pcb_routing;
+mod pcb_routing_items;
+mod pcb_routing_lock;
 pub(crate) mod pcb_sync;
 mod pcb_teardrops;
 pub(crate) mod pcb_text;
@@ -134,6 +136,7 @@ mod solder_margins;
 #[cfg(test)]
 mod stub_obstacle_tests;
 pub mod svg_import;
+pub(crate) mod symbol_copy;
 pub(crate) mod symbol_derive;
 mod symbol_fields;
 pub(crate) mod symbol_graphics;
