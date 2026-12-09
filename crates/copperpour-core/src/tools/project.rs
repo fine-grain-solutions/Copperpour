@@ -77,7 +77,8 @@ pub fn tools() -> Vec<ToolDef> {
              files alone is NOT enough — every symbol instance stores (project \"name\"), and \
              a mismatch there makes KiCAD treat the design as unannotated, losing every \
              reference designator. Equivalent to eeschema's File > Save As. Use dry_run first. \
-             Destination collisions detected during preflight return conflict with the paths.",
+             Destination collisions detected during preflight, for the files, the -backups \
+             folder and the folder renamed by rename_directory, return conflict with the paths.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1190,58 +1191,56 @@ mod tests {
 
     #[tokio::test]
     async fn create_project_stuck_older_journal_names_journal_and_recovery_command() {
-        for prefix in [".copperpour-transaction-", ".konnect-transaction-"] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let notes = dir.path().join("notes.txt");
-            std::fs::write(&notes, "C").unwrap();
-            let journal = dir.path().join(format!("{prefix}stuck.json"));
-            std::fs::write(
-                &journal,
-                r#"{"version":1,"id":"stuck","entries":[{"path":"notes.txt","expected":"A","replacement":"B"}]}"#,
-            )
-            .unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, "C").unwrap();
+        let journal = dir.path().join(".copperpour-transaction-stuck.json");
+        std::fs::write(
+            &journal,
+            r#"{"version":1,"id":"stuck","entries":[{"path":"notes.txt","expected":"A","replacement":"B"}]}"#,
+        )
+        .unwrap();
 
-            let ctx = test_ctx();
-            let args = json!({
-                "path": dir.path().to_str().unwrap(),
-                "name": "demo"
-            });
+        let ctx = test_ctx();
+        let args = json!({
+            "path": dir.path().to_str().unwrap(),
+            "name": "demo"
+        });
 
-            let result = handle_create_project(&args, &ctx)
-                .await
-                .expect("handler should return a structured conflict");
-            assert!(result.is_error);
-            assert_eq!(extract_error_kind(&result).as_deref(), Some("conflict"));
-            let body = response_json(&result);
-            let message = body["message"].as_str().unwrap();
-            assert!(
-                !message.contains("would replace existing path"),
-                "must not claim project creation would replace unrelated path: {body}"
-            );
-            assert!(
-                message.contains(&format!("{prefix}stuck.json")),
-                "must name the stuck journal: {body}"
-            );
-            assert!(
-                message.contains("copperpour transaction status")
-                    && message.contains("copperpour transaction recover"),
-                "must include recovery command: {body}"
-            );
-            let paths = body["error"]["paths"].as_array().unwrap();
-            assert_eq!(paths.len(), 1, "{body}");
-            assert!(
-                paths[0]
-                    .as_str()
-                    .unwrap()
-                    .ends_with(&format!("{prefix}stuck.json")),
-                "conflict path should name the stuck journal, not notes.txt: {body}"
-            );
-            assert!(!dir.path().join("demo.kicad_pro").exists());
-            assert!(!dir.path().join("demo.kicad_sch").exists());
-            assert!(!dir.path().join("demo.kicad_pcb").exists());
-            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "C");
-            assert!(journal.exists());
-        }
+        let result = handle_create_project(&args, &ctx)
+            .await
+            .expect("handler should return a structured conflict");
+        assert!(result.is_error);
+        assert_eq!(extract_error_kind(&result).as_deref(), Some("conflict"));
+        let body = response_json(&result);
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            !message.contains("would replace existing path"),
+            "must not claim project creation would replace unrelated path: {body}"
+        );
+        assert!(
+            message.contains(".copperpour-transaction-stuck.json"),
+            "must name the stuck journal: {body}"
+        );
+        assert!(
+            message.contains("copperpour transaction status")
+                && message.contains("copperpour transaction recover"),
+            "must include recovery command: {body}"
+        );
+        let paths = body["error"]["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 1, "{body}");
+        assert!(
+            paths[0]
+                .as_str()
+                .unwrap()
+                .ends_with(".copperpour-transaction-stuck.json"),
+            "conflict path should name the stuck journal, not notes.txt: {body}"
+        );
+        assert!(!dir.path().join("demo.kicad_pro").exists());
+        assert!(!dir.path().join("demo.kicad_sch").exists());
+        assert!(!dir.path().join("demo.kicad_pcb").exists());
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "C");
+        assert!(journal.exists());
     }
 
     #[test]
@@ -2190,9 +2189,27 @@ async fn handle_rename_project(
         }
         planned_files.push((from, to));
     }
+    // The auto-backup folder and, on request, the directory are named after
+    // the project too. Their destinations are checked with the files: once
+    // the files move, a clash could no longer be refused cleanly.
+    let backups_from = dir.join(format!("{old_name}-backups"));
+    let backups_to = backups_from
+        .is_dir()
+        .then(|| dir.join(format!("{new_name}-backups")));
+    let new_dir = dir
+        .parent()
+        .filter(|_| {
+            rename_dir && dir.file_name().and_then(|s| s.to_str()) == Some(old_name.as_str())
+        })
+        .map(|parent| parent.join(&new_name));
+    for to in backups_to.iter().chain(&new_dir) {
+        if std::fs::symlink_metadata(to).is_ok() {
+            collisions.push(to.display().to_string());
+        }
+    }
     if !collisions.is_empty() {
         let message = format!(
-            "Refusing to rename: these target files already exist: {}",
+            "Refusing to rename: these targets already exist: {}",
             collisions.join(", ")
         );
         return Ok(CallToolResult::error_kind(
@@ -2229,6 +2246,7 @@ async fn handle_rename_project(
     // Every file is read before anything moves, and each is replaced below
     // only if it still holds what was read here (#851).
     let mut rewritten = Vec::new();
+    let mut rewritten_paths = Vec::new();
     let mut transitions = Vec::new();
     for (source, target) in &targets {
         let sexp = matches!(
@@ -2248,6 +2266,7 @@ async fn handle_rename_project(
             }));
         }
         if !dry_run && hits > 0 {
+            rewritten_paths.push(target.display().to_string());
             transitions.push(FileTransition::replace(target, text, updated));
         }
     }
@@ -2286,29 +2305,47 @@ async fn handle_rename_project(
         }
     }
 
-    // The auto-backup folder is named after the project too.
-    let backups_from = dir.join(format!("{old_name}-backups"));
-    let mut backups = serde_json::Value::Null;
-    if backups_from.is_dir() {
-        let backups_to = dir.join(format!("{new_name}-backups"));
-        if !dry_run && !backups_to.exists() {
-            std::fs::rename(&backups_from, &backups_to)?;
-        }
-        backups = json!(backups_to.file_name().and_then(|s| s.to_str()));
-    }
-
-    let mut directory = serde_json::Value::Null;
-    if rename_dir && dir.file_name().and_then(|s| s.to_str()) == Some(old_name.as_str()) {
-        if let Some(parent) = dir.parent() {
-            let new_dir = parent.join(&new_name);
-            if !new_dir.exists() {
-                if !dry_run {
-                    std::fs::rename(&dir, &new_dir)?;
+    // The files have moved and been rewritten; a folder rename failing now
+    // must say what was done and what was not, rather than read as a refusal.
+    if !dry_run {
+        let folders: Vec<(&Path, &Path)> = backups_to
+            .iter()
+            .map(|to| (backups_from.as_path(), to.as_path()))
+            .chain(new_dir.iter().map(|to| (dir.as_path(), to.as_path())))
+            .collect();
+        let describe =
+            |(from, to): (&Path, &Path)| format!("{} to {}", from.display(), to.display());
+        for (i, &(from, to)) in folders.iter().enumerate() {
+            if let Err(e) = std::fs::rename(from, to) {
+                let renamed: Vec<String> = planned_files
+                    .iter()
+                    .map(|(from, to)| describe((from.as_path(), to.as_path())))
+                    .chain(folders[..i].iter().copied().map(describe))
+                    .collect();
+                let mut reason = format!(
+                    "Renamed {}, and rewrote project references in [{}], but renaming {} \
+                     failed ({e}).",
+                    renamed.join(", "),
+                    rewritten_paths.join(", "),
+                    describe((from, to))
+                );
+                let skipped: Vec<String> = folders[i + 1..].iter().copied().map(describe).collect();
+                if !skipped.is_empty() {
+                    reason.push_str(&format!(
+                        " Renaming {} was not attempted.",
+                        skipped.join(", ")
+                    ));
                 }
-                directory = json!(new_dir.display().to_string());
+                reason.push_str(" Nothing was undone.");
+                return Ok(rename_uncertain(&dir, reason));
             }
         }
     }
+    let backups = json!(backups_to
+        .as_ref()
+        .and_then(|to| to.file_name())
+        .and_then(|s| s.to_str()));
+    let directory = json!(new_dir.as_ref().map(|d| d.display().to_string()));
 
     Ok(CallToolResult::json(&json!({
         "dry_run": dry_run,
@@ -2786,6 +2823,183 @@ mod rename_revision_tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// The project in `root/folder`, with its backups folder.
+    #[cfg(all(unix, feature = "issue-reporting"))]
+    fn project_in_own_directory(root: &Path, folder: &str) -> (PathBuf, PathBuf) {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(dir.join("multichannel_mixer-backups")).unwrap();
+        std::fs::write(
+            dir.join("multichannel_mixer-backups/multichannel_mixer.zip"),
+            "backup",
+        )
+        .unwrap();
+        (project(&dir), dir)
+    }
+
+    /// A rename served with a report store of its own; returns the result and
+    /// the number of reports captured.
+    #[cfg(all(unix, feature = "issue-reporting"))]
+    async fn served_rename(pro: &Path, rename_directory: bool) -> (CallToolResult, usize) {
+        let handler = McpHandler::new(ServerConfig {
+            auto_load_toolsets: true,
+            eager_toolsets: true,
+            ..Default::default()
+        })
+        .await
+        .expect("handler builds");
+        let (_store, reporter, _sent) = crate::test_support::isolated_issue_reporter(&handler);
+        let response = handler
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 1293, "method": "tools/call",
+                "params": { "name": "rename_project", "arguments": {
+                    "project": pro.to_string_lossy(), "new_name": "mixer",
+                    "rename_directory": rename_directory
+                }}
+            }))
+            .await
+            .expect("tools/call receives a response");
+        let result = serde_json::from_value(response.result.expect("a result")).unwrap();
+        (result, reporter.list_pending().len())
+    }
+
+    /// Every path under `root`, with its contents or link target.
+    #[cfg(all(unix, feature = "issue-reporting"))]
+    fn tree(root: &Path) -> Vec<(PathBuf, String)> {
+        let mut entries = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+            let contents = if kind.is_symlink() {
+                format!("-> {}", std::fs::read_link(&path).unwrap().display())
+            } else if kind.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                "dir".to_owned()
+            } else {
+                read(&path)
+            };
+            entries.push((path, contents));
+        }
+        entries.sort();
+        entries
+    }
+
+    /// The backups folder and the directory are checked with the files: a
+    /// link to nothing at either new name is refused before anything moves.
+    /// The directory is checked only when it is to be renamed.
+    #[cfg(all(unix, feature = "issue-reporting"))]
+    #[tokio::test]
+    async fn an_occupied_folder_name_is_refused_before_anything_moves() {
+        for (folder, rename_dir, dir_renamed) in [
+            ("multichannel_mixer", true, true),
+            ("multichannel_mixer", false, false),
+            ("other", true, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (pro, dir) = project_in_own_directory(root.path(), folder);
+            let backups = dir.join("mixer-backups");
+            let new_dir = root.path().join("mixer");
+            std::os::unix::fs::symlink("missing", &backups).unwrap();
+            std::os::unix::fs::symlink("missing", &new_dir).unwrap();
+            let before = tree(root.path());
+
+            let (result, reports) = served_rename(&pro, rename_dir).await;
+            assert!(result.is_error, "{:?}", body(&result));
+            let body = body(&result);
+            assert_eq!(body["error"]["kind"], "conflict", "{body}");
+            let mut clashes = vec![backups.display().to_string()];
+            if dir_renamed {
+                clashes.push(new_dir.display().to_string());
+            }
+            assert_eq!(body["error"]["paths"], json!(clashes), "{body}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Refusing to rename: these targets already exist:"),
+                "{body}"
+            );
+            assert_eq!(reports, 0, "a refusal is not a bug report");
+            assert_eq!(tree(root.path()), before);
+        }
+    }
+
+    /// A folder rename that fails once the files have moved says what moved,
+    /// which files were rewritten and which rename was not attempted, and
+    /// stays reportable.
+    #[cfg(all(unix, feature = "issue-reporting"))]
+    #[tokio::test]
+    async fn a_folder_rename_failing_after_the_files_moved_reports_what_moved() {
+        for backups_fail in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (pro, dir) = project_in_own_directory(root.path(), "multichannel_mixer");
+            let old_backups = dir.join("multichannel_mixer-backups");
+            let new_backups = dir.join("mixer-backups");
+            let new_dir = root.path().join("mixer");
+            // Occupied after the check, while the files are renamed.
+            let (from, to) = if backups_fail {
+                (old_backups.clone(), new_backups.clone())
+            } else {
+                (dir.clone(), new_dir.clone())
+            };
+            rename_rewrite_hook::set({
+                let to = to.clone();
+                move |_| std::fs::write(to, "").unwrap()
+            });
+            let (result, reports) = served_rename(&pro, true).await;
+            assert!(!rename_rewrite_hook::armed(), "the hook did not run");
+
+            assert!(result.is_error, "{:?}", body(&result));
+            let error = &body(&result)["error"];
+            assert_eq!(error["kind"], "mutation_outcome_uncertain", "{error}");
+            assert_eq!(error["path"], dir.display().to_string(), "{error}");
+            let reason = error["reason"].as_str().unwrap();
+            let root_sheet = dir.join("multichannel_mixer.kicad_sch");
+            let files = [
+                (pro.clone(), dir.join("mixer.kicad_pro")),
+                (root_sheet, dir.join("mixer.kicad_sch")),
+            ];
+            for (from, to) in &files {
+                assert!(to.exists() && !from.exists(), "{}", to.display());
+            }
+            let (moved, failed) = reason.split_once(", but renaming ").unwrap();
+            let folders = (!backups_fail).then(|| (old_backups.clone(), new_backups.clone()));
+            for pair in files.iter().chain(&folders) {
+                let pair = format!("{} to {}", pair.0.display(), pair.1.display());
+                assert!(moved.contains(&pair), "{pair} missing from {reason}");
+            }
+            // The child sheet keeps its name; its references were rewritten.
+            let (_, rewrites) = moved.split_once("rewrote project references in [").unwrap();
+            for file in [
+                "mixer.kicad_pro",
+                "mixer.kicad_sch",
+                "multichannel_channel_strip.kicad_sch",
+            ] {
+                let file = dir.join(file).display().to_string();
+                assert!(rewrites.contains(&file), "{file} missing from {reason}");
+            }
+            let child = read(&dir.join("multichannel_channel_strip.kicad_sch"));
+            assert!(child.contains("(project \"mixer\"") && !child.contains("(project \"multi"));
+            let pair = format!("{} to {} failed", from.display(), to.display());
+            assert!(failed.starts_with(&pair), "{pair} missing from {reason}");
+            let skipped = if backups_fail {
+                let (dir, new_dir) = (dir.display(), new_dir.display());
+                format!(" Renaming {dir} to {new_dir} was not attempted.")
+            } else {
+                String::new()
+            };
+            let end = format!(").{skipped} Nothing was undone.");
+            assert!(failed.ends_with(&end), "{end:?} missing from {reason}");
+            assert_eq!(reports, 1, "an unexpected failure stays reportable");
+            let backups = if backups_fail {
+                old_backups
+            } else {
+                new_backups
+            };
+            assert_eq!(read(&backups.join("multichannel_mixer.zip")), "backup");
+            assert!(dir.exists());
+        }
     }
 
     /// A journal an interrupted edit left on the old root name is completed

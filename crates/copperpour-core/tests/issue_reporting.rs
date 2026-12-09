@@ -148,6 +148,70 @@ async fn add_layer_refusals_add_no_report() {
     assert!(events.lock().unwrap().is_empty());
 }
 
+async fn assert_collapsed_wire_refused(tool: &str, mut arguments: Value, field: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let schematic = dir.path().join("sheet.kicad_sch");
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire_over_label_kicad10.kicad_sch"),
+        &schematic,
+    )
+    .unwrap();
+    let before = std::fs::read(&schematic).unwrap();
+    arguments["schematic"] = json!(schematic);
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let config = handler.issue_reporter().effective_config();
+    assert!(config.enabled && config.capture && !config.automatic);
+    let (is_error, body) = call_tool(&handler, "load_toolset", json!({"name": "sch_wiring"})).await;
+    assert!(!is_error, "{body}");
+
+    let (is_error, body) = call_tool(&handler, tool, arguments).await;
+    let after = std::fs::read(&schematic).unwrap();
+    assert!(
+        is_error,
+        "{tool}: {body}; schematic changed: {}",
+        after != before
+    );
+    assert_eq!(body["error"]["kind"], "invalid_argument", "{body}");
+    assert_eq!(body["error"]["field"], field, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Argument '{field}' is invalid: wire endpoints coincide after snapping to the 1.27 mm grid")
+    );
+    assert_eq!(after, before);
+    assert!(handler.issue_reporter().list_pending().is_empty());
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn add_wire_refuses_collapsed_wire_without_writing() {
+    assert_collapsed_wire_refused(
+        "add_wire",
+        json!({"x1": 10, "y1": 10, "x2": 10.4, "y2": 10.3}),
+        "x2",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn batch_add_wire_refuses_collapsed_wire_without_writing_any_segment() {
+    assert_collapsed_wire_refused(
+        "batch_add_wire",
+        json!({"wires": [
+            {"x1": 20.32, "y1": 20.32, "x2": 25.4, "y2": 20.32},
+            {"x1": 10, "y1": 10, "x2": 10.4, "y2": 10.3}
+        ]}),
+        "wires[1]",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn schematic_analysis_directory_is_invalid_without_a_report() {
     let dir = tempfile::tempdir().unwrap();
@@ -185,6 +249,224 @@ async fn schematic_analysis_directory_is_invalid_without_a_report() {
     }
 
     assert_eq!(std::fs::read_dir(schematic).unwrap().count(), 0);
+    assert!(events.lock().unwrap().is_empty());
+}
+
+const PLACEMENT_SHEET: &str = include_str!("fixtures/pin_contact_kicad10/pin_contact.kicad_sch");
+
+fn placement_with_fields(reference: &str, fields: Value) -> Value {
+    json!({
+        "lib_id": "Device:R", "reference": reference, "x": 124.46, "y": 140.97, "fields": fields
+    })
+}
+
+async fn assert_invalid_placement_fields(fields: Value, reason: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = dir.path().join("pin_contact.kicad_sch");
+    std::fs::write(&sheet, PLACEMENT_SHEET).unwrap();
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let config = handler.issue_reporter().effective_config();
+    assert!(config.enabled && config.capture && !config.automatic);
+    let (is_error, body) =
+        call_tool(&handler, "load_toolset", json!({"name": "sch_components"})).await;
+    assert!(!is_error, "{body}");
+
+    let mut args = placement_with_fields("R30", fields);
+    args["schematic"] = json!(sheet);
+    let (is_error, body) = call_tool(&handler, "add_schematic_component", args).await;
+    let saved = std::fs::read_to_string(&sheet).unwrap();
+    let pending = handler.issue_reporter().list_pending();
+    assert!(
+        is_error && body["error"]["kind"] == "invalid_argument",
+        "response: {body}; sheet changed: {}; pending reports: {}",
+        saved != PLACEMENT_SHEET,
+        pending.iter().map(|report| report.count).sum::<u32>()
+    );
+    assert_eq!(body["error"]["field"], "fields", "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Argument 'fields' is invalid: {reason}")
+    );
+    assert_eq!(body["outcome"]["status"], "failed", "{body}");
+    assert_eq!(body["outcome"]["completed"], 0, "{body}");
+    assert!(saved == PLACEMENT_SHEET, "refusal changed the saved sheet");
+    assert!(pending.is_empty());
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn placement_fields_refuse_dnp_before_write() {
+    assert_invalid_placement_fields(
+        json!({"DNP": "yes"}),
+        "'DNP' is reserved; set DNP with the 'dnp' argument of edit_schematic_component",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn placement_fields_refuse_reference_before_write() {
+    assert_invalid_placement_fields(
+        json!({"Reference": "R31"}),
+        "'Reference' is reserved; use the placement's 'reference' argument",
+    )
+    .await;
+}
+
+/// KiCad 10.0.8 exports a lowercase `value` property as the symbol's Value.
+#[tokio::test]
+async fn placement_fields_refuse_lowercase_value_before_write() {
+    assert_invalid_placement_fields(
+        json!({"value": "LOWERVAL"}),
+        "'value' is reserved; use the placement's 'value' argument",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn placement_fields_refuse_numeric_mpn_before_write() {
+    assert_invalid_placement_fields(json!({"MPN": 12345}), "'MPN' must have a string value").await;
+}
+
+#[tokio::test]
+async fn placement_fields_batch_with_every_entry_refused_is_invalid_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = dir.path().join("pin_contact.kicad_sch");
+    std::fs::write(&sheet, PLACEMENT_SHEET).unwrap();
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let config = handler.issue_reporter().effective_config();
+    assert!(config.enabled && config.capture && !config.automatic);
+    let (is_error, body) = call_tool(&handler, "load_toolset", json!({"name": "sch_batch"})).await;
+    assert!(!is_error, "{body}");
+
+    let (is_error, body) = call_tool(
+        &handler,
+        "batch_place_components",
+        json!({"schematic": sheet, "components": [
+            placement_with_fields("R30", json!({"MPN": 12345})),
+        ]}),
+    )
+    .await;
+    let pending = handler.issue_reporter().list_pending();
+    assert!(
+        is_error && body["error"]["kind"] == "invalid_argument",
+        "response: {body}; pending reports: {}",
+        pending.iter().map(|report| report.count).sum::<u32>()
+    );
+    assert_eq!(body["error"]["field"], "components", "{body}");
+    assert_eq!(
+        body["message"],
+        "Argument 'components' is invalid: every entry was refused; see 'failures'"
+    );
+    assert_eq!(body["outcome"]["status"], "failed", "{body}");
+    assert_eq!(body["outcome"]["retry"]["scope"], "whole_request", "{body}");
+    let detail: Value =
+        serde_json::from_str(body["failures"][0]["message"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        detail["message"],
+        "Argument 'fields' is invalid: 'MPN' must have a string value"
+    );
+    assert!(std::fs::read_to_string(&sheet).unwrap() == PLACEMENT_SHEET);
+    assert!(pending.is_empty());
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn placement_fields_batch_refuses_bad_items_and_saves_valid_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = dir.path().join("pin_contact.kicad_sch");
+    std::fs::write(&sheet, PLACEMENT_SHEET).unwrap();
+    let before = copperpour_schematic_editor::Schematic::load(&sheet).unwrap();
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let config = handler.issue_reporter().effective_config();
+    assert!(config.enabled && config.capture && !config.automatic);
+    let (is_error, body) = call_tool(&handler, "load_toolset", json!({"name": "sch_batch"})).await;
+    assert!(!is_error, "{body}");
+
+    let (is_error, body) = call_tool(
+        &handler,
+        "batch_place_components",
+        json!({"schematic": sheet, "components": [
+            placement_with_fields("R30", json!({"dnp": "yes"})),
+            placement_with_fields("R31", json!({"Value": "1k"})),
+            placement_with_fields("R32", json!({"Footprint": "Resistor_SMD:R_0603_1608Metric"})),
+            // KiCad 10.0.8 reads a lowercase `datasheet` or `description` as that field.
+            placement_with_fields("R30", json!({
+                "MPN": "12345",
+                "datasheet": "https://example.com/resistor.pdf",
+                "description": "Thin film resistor"
+            })),
+        ]}),
+    )
+    .await;
+    let pending = handler.issue_reporter().list_pending();
+    assert!(
+        !is_error && body["outcome"]["status"] == "partial",
+        "response: {body}; pending reports: {}",
+        pending.iter().map(|report| report.count).sum::<u32>()
+    );
+    assert_eq!(body["placed_count"], 1, "{body}");
+    assert_eq!(body["placed"][0]["reference"], "R30", "{body}");
+    assert_eq!(
+        body["outcome"]["retry"]["item_indexes"],
+        json!([0, 1, 2]),
+        "{body}"
+    );
+    let failures = body["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 3, "{body}");
+    for (index, (failure, reason)) in failures
+        .iter()
+        .zip([
+            "'dnp' is reserved; set DNP with the 'dnp' argument of edit_schematic_component",
+            "'Value' is reserved; use the placement's 'value' argument",
+            "'Footprint' is reserved; use the placement's 'footprint' argument",
+        ])
+        .enumerate()
+    {
+        assert_eq!(failure["index"], index, "{failure}");
+        assert_eq!(failure["kind"], "invalid_argument", "{failure}");
+        let detail: Value = serde_json::from_str(failure["message"].as_str().unwrap()).unwrap();
+        assert_eq!(detail["error"]["field"], "fields", "{detail}");
+        assert_eq!(
+            detail["message"],
+            format!("Argument 'fields' is invalid: {reason}")
+        );
+    }
+
+    let saved = copperpour_schematic_editor::Schematic::load(&sheet).unwrap();
+    assert_eq!(saved.symbols.len(), before.symbols.len() + 1);
+    let placed = saved
+        .symbols
+        .iter()
+        .find(|symbol| symbol.reference() == Some("R30"))
+        .unwrap();
+    assert_eq!(placed.property("MPN"), Some("12345"));
+    assert_eq!(
+        placed.property("Datasheet"),
+        Some("https://example.com/resistor.pdf")
+    );
+    assert_eq!(placed.property("Description"), Some("Thin film resistor"));
+    assert_eq!(placed.property("datasheet"), None);
+    assert_eq!(placed.property("description"), None);
+    assert_eq!(placed.property("dnp"), None);
+    assert!(pending.is_empty());
     assert!(events.lock().unwrap().is_empty());
 }
 
@@ -814,6 +1096,62 @@ async fn report_issue_validates_categories_and_conditional_required_fields() {
 }
 
 #[tokio::test]
+async fn footprint_courtyards_refusals_add_no_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.kicad_pcb");
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/specctra_two_resistors.kicad_pcb"),
+        &board,
+    )
+    .unwrap();
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let config = handler.issue_reporter().effective_config();
+    assert!(config.enabled && config.capture && !config.automatic);
+    let (is_error, body) = call_tool(&handler, "load_toolset", json!({"name": "placement"})).await;
+    assert!(!is_error, "{body}");
+
+    for (references, field, reason) in [
+        (
+            json!(["R1", "R9", "U1"]),
+            "references",
+            "not on this board: R9, U1",
+        ),
+        (json!([]), "references", "[] has less than 1 item"),
+        (
+            json!(["R1", "R1"]),
+            "references",
+            "[\"R1\",\"R1\"] has non-unique elements",
+        ),
+        (
+            json!([""]),
+            "references[0]",
+            "\"\" is shorter than 1 character",
+        ),
+    ] {
+        let (is_error, body) = call_tool(
+            &handler,
+            "list_footprint_courtyards",
+            json!({"board": board, "references": references, "board_source": "saved"}),
+        )
+        .await;
+        assert!(is_error, "{body}");
+        assert_eq!(body["error"]["kind"], "invalid_argument", "{body}");
+        assert_eq!(body["error"]["field"], field, "{body}");
+        assert_eq!(body["error"]["reason"], reason, "{body}");
+        assert!(handler.issue_reporter().list_pending().is_empty());
+    }
+
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn report_issue_refuses_when_disabled_and_sends_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (handler, events) = make_handler(
@@ -902,9 +1240,10 @@ async fn scrubbing_strips_project_path_home_and_prior_tool_arguments() {
     );
     assert!(captured[0].server_name.is_none());
     assert!(captured[0].user.is_none());
+    let expected_version = copperpour_core::guidance::build_version_label();
     assert_eq!(
         captured[0].release.as_deref(),
-        Some(format!("copperpour@{}", env!("CARGO_PKG_VERSION")).as_str())
+        Some(format!("copperpour@{expected_version}").as_str())
     );
 }
 

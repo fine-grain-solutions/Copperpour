@@ -295,7 +295,7 @@ fn replace_polygon_outline(
         );
     }
 
-    let nodes = points_mm
+    let nodes: Vec<_> = points_mm
         .iter()
         .map(|&(x, y)| {
             let (rx, ry) =
@@ -310,21 +310,41 @@ fn replace_polygon_outline(
             }
         })
         .collect();
+    // An outline whose last point repeats its first goes out open so KiCad
+    // keeps that point, as `builders::board_polygon` sends one (#949).
+    let closed = nodes.first() != nodes.last();
 
     if let Some(s) = shape.shape.as_mut() {
         s.geometry = Some(kiapi::common::types::graphic_shape::Geometry::Polygon(
             kiapi::common::types::PolySet {
                 polygons: vec![kiapi::common::types::PolygonWithHoles {
-                    outline: Some(kiapi::common::types::PolyLine {
-                        nodes,
-                        closed: true,
-                    }),
+                    outline: Some(kiapi::common::types::PolyLine { nodes, closed }),
                     holes: vec![],
                 }],
             },
         ));
     }
     Ok(kind)
+}
+
+/// Apply [`crate::builders::open_repeated_closing_points`] to each footprint
+/// among `items`, re-encoding only the footprints it changes, so every other
+/// item and every footprint without such an outline goes out byte for byte as
+/// the caller packed it.
+fn keep_repeated_closing_points(items: &mut [prost_types::Any]) {
+    for item in items
+        .iter_mut()
+        .filter(|item| crate::builders::any_is(item, "kiapi.board.types.FootprintInstance"))
+    {
+        let Ok(mut footprint) =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
+        else {
+            continue;
+        };
+        if crate::builders::open_repeated_closing_points(&mut footprint) {
+            item.value = footprint.encode_to_vec();
+        }
+    }
 }
 
 /// The defining vertices of a graphic geometry, in absolute board nanometres.
@@ -2845,14 +2865,14 @@ impl KiCadIpcClient {
                     .iter()
                     .filter_map(|layer| layer.size.as_ref())
                     .map(|size| nm_to_mm(size.x_nm.max(size.y_nm)))
-                    .filter(|diameter| diameter.is_finite() && *diameter > 0.0)
+                    .filter(|diameter| *diameter > 0.0)
                     .reduce(f64::max)
             });
             let via_drill_mm = via_stack
                 .and_then(|stack| stack.drill.as_ref())
                 .and_then(|drill| drill.diameter.as_ref())
                 .map(|diameter| nm_to_mm(diameter.x_nm.max(diameter.y_nm)))
-                .filter(|diameter| diameter.is_finite() && *diameter > 0.0);
+                .filter(|diameter| *diameter > 0.0);
             let class_name = if class.name.is_empty() {
                 class.constituents.join("+")
             } else {
@@ -2866,11 +2886,11 @@ impl KiCadIpcClient {
                     track_width_mm: board
                         .and_then(|settings| settings.track_width.as_ref())
                         .map(|distance| nm_to_mm(distance.value_nm))
-                        .filter(|value| value.is_finite() && *value > 0.0),
+                        .filter(|value| *value > 0.0),
                     clearance_mm: board
                         .and_then(|settings| settings.clearance.as_ref())
                         .map(|distance| nm_to_mm(distance.value_nm))
-                        .filter(|value| value.is_finite() && *value >= 0.0),
+                        .filter(|value| *value >= 0.0),
                     via_diameter_mm,
                     via_drill_mm,
                 },
@@ -3142,7 +3162,8 @@ impl KiCadIpcClient {
     /// empty list, because it is KiCad saying none of these items exist.
     /// Every other refusal stays an error: a read that failed says nothing
     /// about whether the items are there. An empty `ids` sends nothing.
-    /// Callers check the returned items against what they asked for.
+    /// Callers check the returned items against what they asked for. A reply
+    /// whose header names another board is refused.
     pub fn get_items_by_id_in(
         &self,
         document: kiapi::common::types::DocumentSpecifier,
@@ -3152,7 +3173,7 @@ impl KiCadIpcClient {
             return Ok(Vec::new());
         }
         let cmd = kiapi::common::commands::GetItemsById {
-            header: Some(header_for(document)),
+            header: Some(header_for(document.clone())),
             items: ids
                 .iter()
                 .map(|id| kiapi::common::types::Kiid { value: id.clone() })
@@ -3173,6 +3194,16 @@ impl KiCadIpcClient {
         let response =
             unpack_required::<kiapi::common::commands::GetItemsResponse>(response, "GetItemsById")?;
         ensure_item_request_ok(response.status, "item lookup")?;
+        if let Some(observed) = response.header.and_then(|header| header.document) {
+            anyhow::ensure!(
+                observed == document
+                    || matches!(
+                        (board_document_path(&observed), board_document_path(&document)),
+                        (Some(observed), Some(expected)) if observed == expected
+                    ),
+                "GetItemsById response names a different board"
+            );
+        }
         Ok(response.items)
     }
 
@@ -3451,14 +3482,20 @@ impl KiCadIpcClient {
     }
 
     /// As [`Self::update_items`], targeting a specific open document.
+    ///
+    /// A footprint among `items` goes out with each outline whose last point
+    /// repeats its first marked open ([`keep_repeated_closing_points`]), so a
+    /// move, rotation or any other update that resends a whole footprint
+    /// keeps the polygons it did not edit (#1326).
     pub fn update_items_in(
         &self,
         document: kiapi::common::types::DocumentSpecifier,
-        items: Vec<prost_types::Any>,
+        mut items: Vec<prost_types::Any>,
     ) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
+        keep_repeated_closing_points(&mut items);
         let expected_count = items.len();
         let header = header_for(document);
         let cmd = kiapi::common::commands::UpdateItems {
@@ -4071,8 +4108,33 @@ impl KiCadIpcClient {
         pad_ids: &[String],
         layer: kiapi::board::types::BoardLayer,
     ) -> Result<Vec<kiapi::common::types::PolygonWithHoles>> {
+        let layer_label = crate::builders::layer_name(layer).unwrap_or(layer.as_str_name());
+        let mut by_pad = self.get_answered_pad_shapes_in(document, pad_ids, layer)?;
+        pad_ids
+            .iter()
+            .map(|id| {
+                by_pad.remove(id).with_context(|| {
+                    format!("KiCad returned no copper outline for pad {id} on {layer_label}")
+                })
+            })
+            .collect()
+    }
+
+    /// The copper outlines on `layer` KiCad answered for the pads in
+    /// `pad_ids`, keyed by pad KIID: as [`Self::get_pad_shapes_as_polygons_in`],
+    /// except that a pad KiCad left out is absent from the map rather than an
+    /// error, for a caller that can do without that one outline. A transport
+    /// or document failure, a reply pairing pads and outlines unevenly, a pad
+    /// answered twice or one not asked for are still errors.
+    pub fn get_answered_pad_shapes_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        pad_ids: &[String],
+        layer: kiapi::board::types::BoardLayer,
+    ) -> Result<std::collections::HashMap<String, kiapi::common::types::PolygonWithHoles>> {
+        let mut by_pad = std::collections::HashMap::new();
         if pad_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(by_pad);
         }
         let layer_label = crate::builders::layer_name(layer).unwrap_or(layer.as_str_name());
         let command = kiapi::board::commands::GetPadShapeAsPolygon {
@@ -4093,26 +4155,19 @@ impl KiCadIpcClient {
             response.pads.len(),
             response.polygons.len()
         );
-        let mut by_pad = std::collections::HashMap::new();
         for (pad, polygon) in response.pads.into_iter().zip(response.polygons) {
+            anyhow::ensure!(
+                pad_ids.contains(&pad.value),
+                "KiCad returned an outline for pad {}, which was not asked for",
+                pad.value
+            );
             anyhow::ensure!(
                 by_pad.insert(pad.value.clone(), polygon).is_none(),
                 "KiCad answered pad {} twice for its outline on {layer_label}",
                 pad.value
             );
         }
-        let outlines = pad_ids
-            .iter()
-            .map(|id| {
-                by_pad.remove(id).with_context(|| {
-                    format!("KiCad returned no copper outline for pad {id} on {layer_label}")
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(extra) = by_pad.keys().next() {
-            anyhow::bail!("KiCad returned an outline for pad {extra}, which was not asked for");
-        }
-        Ok(outlines)
+        Ok(by_pad)
     }
 
     /// Whether each pad or via in `item_ids` has copper on each of `layers`
@@ -6097,35 +6152,27 @@ impl KiCadIpcClient {
         )
     }
 
-    /// Measure every item of an exact open board (#688).
-    ///
-    /// KiCad answers `GetBoundingBox` only for the KIIDs a request names: an
-    /// empty list returns no boxes on every board (measured on KiCad 10.0.5),
-    /// which is how this read used to report an empty board for all of them.
-    /// So each class of board item is listed with `GetItems`, one class per
-    /// request, and every KIID is measured in one `BBM_ITEM_ONLY` request
-    /// through [`Self::get_item_boxes_in`], which requires exactly one box
-    /// back for each.
+    /// Every item of an exact open board by KIID: each class of board item
+    /// listed with `GetItems`, one class per request (#688), but for the
+    /// classes `skip` names by response key, which a caller reads by their own
+    /// messages (#653).
     ///
     /// A class KiCad declines to list (`AS_BAD_REQUEST`) is named in
     /// `unavailable` with KiCad's answer instead of vanishing from the read.
     /// KiCad 10.0.5 declines tables and generators; KiCad 10.0.7+ lists tables
-    /// as `kiapi.board.types.Table` (so they are measured) and still declines
-    /// generators. Generators have no message in the bundled protocol yet, so a
-    /// KiCad that lists them is reported too, with how many it listed. Any other
-    /// failure still fails the read.
-    ///
-    /// `BBM_ITEM_ONLY` leaves a footprint's text out of its box: board extents
-    /// mean board geometry, and footprint text can sit tens of millimetres off
-    /// a real board.
+    /// as `kiapi.board.types.Table` and still declines generators. Generators
+    /// have no message in the bundled protocol yet, so a KiCad that lists them
+    /// is reported too, with how many it listed. Any other failure still fails
+    /// the read.
     ///
     /// KiCad 10.0.5 can list a KIID more than once (zones it generates on load
-    /// share them). Each KIID is measured once, and the response says how many
+    /// share them). Each KIID is listed once, and the answer says how many
     /// were shared rather than failing the read.
-    pub fn get_board_bounds_in(
+    pub fn list_board_items_in(
         &self,
         document: kiapi::common::types::DocumentSpecifier,
-    ) -> Result<IpcBoardBounds> {
+        skip: &[&str],
+    ) -> Result<IpcBoardItems> {
         use kiapi::board::types as board;
         use kiapi::common::types::KiCadObjectType as Kind;
 
@@ -6185,10 +6232,13 @@ impl KiCadIpcClient {
 
         let mut ids = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut measured = std::collections::BTreeMap::new();
+        let mut listed = std::collections::BTreeMap::new();
         let mut shared_kiid_count = 0;
         let mut unavailable = Vec::new();
         for (kind, message, key) in CLASSES {
+            if skip.contains(&key) {
+                continue;
+            }
             let items = match self.list_class_in(document.clone(), kind, key)? {
                 Listed::Items(items) => items,
                 Listed::Refused(reason) => {
@@ -6225,13 +6275,13 @@ impl KiCadIpcClient {
                     _ => unreachable!("unhandled board bounds class {kind:?}"),
                 }?;
                 if seen.insert(id.clone()) {
-                    ids.push(id);
+                    ids.push((key.to_string(), id));
                 } else {
                     shared_kiid_count += 1;
                 }
             }
             if !items.is_empty() {
-                measured.insert(key.to_string(), items.len());
+                listed.insert(key.to_string(), items.len());
             }
         }
         for (kind, key) in UNREADABLE {
@@ -6247,7 +6297,33 @@ impl KiCadIpcClient {
                 reason,
             });
         }
+        Ok(IpcBoardItems {
+            ids,
+            listed,
+            shared_kiid_count,
+            unavailable,
+        })
+    }
 
+    /// Measure every item of an exact open board (#688).
+    ///
+    /// KiCad answers `GetBoundingBox` only for the KIIDs a request names: an
+    /// empty list returns no boxes on every board (measured on KiCad 10.0.5),
+    /// which is how this read used to report an empty board for all of them.
+    /// So every item is listed by [`Self::list_board_items_in`], and every
+    /// KIID is measured in one `BBM_ITEM_ONLY` request through
+    /// [`Self::get_item_boxes_in`], which requires exactly one box back for
+    /// each.
+    ///
+    /// `BBM_ITEM_ONLY` leaves a footprint's text out of its box: board extents
+    /// mean board geometry, and footprint text can sit tens of millimetres off
+    /// a real board.
+    pub fn get_board_bounds_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<IpcBoardBounds> {
+        let listed = self.list_board_items_in(document.clone(), &[])?;
+        let ids: Vec<String> = listed.ids.into_iter().map(|(_, id)| id).collect();
         let boxes = self.get_item_boxes_in(document, &ids)?;
         let mut extents: Option<IpcBoardExtents> = None;
         for bounds in boxes.values() {
@@ -6282,13 +6358,13 @@ impl KiCadIpcClient {
         }
         Ok(IpcBoardBounds {
             extents,
-            measured,
-            shared_kiid_count,
-            unavailable,
+            measured: listed.listed,
+            shared_kiid_count: listed.shared_kiid_count,
+            unavailable: listed.unavailable,
         })
     }
 
-    /// List one class for [`Self::get_board_bounds_in`], separating KiCad's
+    /// List one class for [`Self::list_board_items_in`], separating KiCad's
     /// refusal of the class from a failure of the read.
     fn list_class_in(
         &self,
@@ -8306,15 +8382,10 @@ mod recovery_tests {
     #[ignore = "requires COPPERPOUR_LIVE_RECOVERY_BOARD (disposable open PCB) and enabled KiCad API"]
     fn bounded_recovery_live_delayed_create_restores_snapshot() {
         let board = PathBuf::from(
-            // KONNECT_LIVE_RECOVERY_BOARD is the name before the rename; an empty
-            // value counts as unset, as in `copperpour_core::app_dirs::env_var`.
-            [
-                "COPPERPOUR_LIVE_RECOVERY_BOARD",
-                "KONNECT_LIVE_RECOVERY_BOARD",
-            ]
-            .iter()
-            .find_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
-            .expect("disposable board path required"),
+            // An empty value counts as unset, as in `copperpour_core::app_dirs::env_var`.
+            std::env::var_os("COPPERPOUR_LIVE_RECOVERY_BOARD")
+                .filter(|v| !v.is_empty())
+                .expect("disposable board path required"),
         );
         let real_address = std::env::var("KICAD_API_SOCKET")
             .ok()
@@ -9582,6 +9653,68 @@ mod footprint_graphic_tests {
             );
         }
     }
+    /// #1326: before `UpdateItems`, a footprint holding a closed outline that
+    /// repeats its first point is re-encoded with that outline open; any other
+    /// item, and a footprint without one, goes out as packed.
+    #[test]
+    fn only_footprints_with_a_repeated_closing_point_are_re_encoded() {
+        let closed_repeat = || {
+            let mut shape = builders::board_polygon(
+                "F.SilkS",
+                0.12,
+                true,
+                &[vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]],
+            );
+            if let Some(kiapi::common::types::graphic_shape::Geometry::Polygon(set)) = shape
+                .shape
+                .as_mut()
+                .and_then(|shape| shape.geometry.as_mut())
+            {
+                set.polygons[0].outline.as_mut().unwrap().closed = true;
+            }
+            builders::pack_any(&shape, "kiapi.board.types.BoardGraphicShape")
+        };
+        let footprint = |items: Vec<prost_types::Any>| {
+            builders::pack_any(
+                &kiapi::board::types::FootprintInstance {
+                    definition: Some(kiapi::board::types::Footprint {
+                        items,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "kiapi.board.types.FootprintInstance",
+            )
+        };
+        let plain = footprint(vec![builders::pack_any(
+            &builders::board_segment("F.SilkS", 0.12, 0.0, 0.0, 1.0, 0.0),
+            "kiapi.board.types.BoardGraphicShape",
+        )]);
+        let mut items = vec![
+            footprint(vec![closed_repeat()]),
+            closed_repeat(),
+            plain.clone(),
+        ];
+        let board_graphic = items[1].clone();
+
+        keep_repeated_closing_points(&mut items);
+
+        let sent =
+            kiapi::board::types::FootprintInstance::decode(items[0].value.as_slice()).unwrap();
+        let mut expected = kiapi::board::types::FootprintInstance::decode(
+            footprint(vec![closed_repeat()]).value.as_slice(),
+        )
+        .unwrap();
+        assert!(builders::open_repeated_closing_points(&mut expected));
+        assert_eq!(sent, expected);
+        assert!(builders::footprint_holds_open_polygon(&sent));
+        assert_eq!(
+            items[1], board_graphic,
+            "a board graphic is not a footprint"
+        );
+        assert_eq!(items[2], plain);
+    }
+
     // ─── replace_polygon_outline: every refusal, and the rebuild ───────────
     //
     // These guards sit between a caller's request and an `UpdateItems` that

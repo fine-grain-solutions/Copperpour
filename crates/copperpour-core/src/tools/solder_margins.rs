@@ -2,6 +2,7 @@
 //! writes and reads them (`PCB_IO_KICAD_SEXPR::format` for `PAD` and
 //! `FOOTPRINT`, and the matching cases of `PCB_IO_KICAD_SEXPR_PARSER`).
 
+use copperpour_ipc::builders::nm_to_mm;
 use copperpour_sexp::writer::{apply_edits, find_direct_child_blocks, SexpEdit};
 use copperpour_sexp::{parse_sexp, SexpNode};
 use serde_json::json;
@@ -129,7 +130,7 @@ pub(super) fn requested(args: &serde_json::Value) -> Result<Vec<(Margin, Setting
         let setting = match value {
             serde_json::Value::String(text) if text == "inherited" => Setting::Inherited,
             serde_json::Value::Number(number) => {
-                let Some(value) = number.as_f64().filter(|value| value.is_finite()) else {
+                let Some(value) = number.as_f64() else {
                     return Err(refusal("must be a finite number".to_string()));
                 };
                 if margin.is_ratio() {
@@ -148,7 +149,7 @@ pub(super) fn requested(args: &serde_json::Value) -> Result<Vec<(Margin, Setting
                     let nm = nm as i64;
                     Setting::Set {
                         text: super::pcb_board_outline::mm_text(nm),
-                        value: nm as f64 / 1e6,
+                        value: nm_to_mm(nm),
                     }
                 }
             }

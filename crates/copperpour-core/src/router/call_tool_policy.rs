@@ -34,11 +34,8 @@
 //! What every tool does as the server's own bookkeeping is not counted, since
 //! no argument steers it and no design depends on it: the call log, the empty
 //! per-document lock file a consistent read creates in Copperpour's state
-//! directory, in-memory result caches, the one-time rename of Copperpour's
-//! own legacy directory in the user's home, and the note that a board was
-//! seen open in KiCad, which only makes later file fallbacks refuse sooner.
-//! A tool that renames a legacy `.konnect` directory inside a project
-//! directory the caller names is not read-only.
+//! directory, in-memory result caches, and the note that a board was seen open
+//! in KiCad, which only makes later file fallbacks refuse sooner.
 //!
 //! The lists are reviewed by hand. They are not derived from `BoardAccess`,
 //! which says how a tool reaches a board and nothing about files,
@@ -129,8 +126,11 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "query_vias",
     // pcb_copper
     "get_teardrop_settings",
+    "plan_zone_stitching",
+    "query_pcb_items",
     // placement
     "get_placement_overview",
+    "list_footprint_courtyards",
     "score_placement",
     // pcb_export
     "check_3d_models",

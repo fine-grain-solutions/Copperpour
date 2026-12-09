@@ -36,7 +36,8 @@ The three board-write gates are:
 
 - `KiCadIpcClient::ensure_board_is_active` in `copperpour-ipc/src/client.rs`
   prevents a request naming one board from changing another open board.
-- `attempt_ipc_write` in `copperpour-core/src/tools/pcb_board.rs` permits a file
+- `attempt_ipc_write` in `copperpour-core/src/tools/pcb_board/write_gate.rs`
+  permits a file
   fallback only when IPC is unreachable. A response from KiCad, including a
   rejection, fails closed.
 - `refuse_if_board_open_in_kicad` in the same module protects file-only tools
@@ -126,9 +127,9 @@ source selection runs through one shared module,
 ### Eligible read-only tools (`board_source`)
 
 `get_board_info`, `get_board_extents`, `get_layer_list`, `get_netclasses`,
-`list_zones`, `score_placement`, `get_placement_overview`, `check_clearance`,
-`get_component_pads`, and `get_pad_position` accept an optional `board_source`
-selector:
+`list_zones`, `score_placement`, `get_placement_overview`,
+`list_footprint_courtyards`, `check_clearance`, `get_component_pads`, and
+`get_pad_position` accept an optional `board_source` selector:
 
 - `"auto"` (default): uses the exact requested board open in KiCad over IPC when
   available; falls back to the saved `.kicad_pcb` file only when no live board
@@ -300,11 +301,10 @@ So a value present only in a lower-priority file has no effect while a
 higher-priority file exists.
 
 1. `copperpour.toml` in the working directory;
-2. `konnect.toml` in the working directory, its name before the rename;
-3. `settings.json` in the working directory;
-4. `settings.json` beside the executable;
-5. `settings.json` one directory above the executable;
-6. the platform configuration directory.
+2. `settings.json` in the working directory;
+3. `settings.json` beside the executable;
+4. `settings.json` one directory above the executable;
+5. the platform configuration directory.
 
 Two consequences worth stating outright, because both have been reported as
 missing functionality:
@@ -312,8 +312,8 @@ missing functionality:
 - In the standard plugin layout a `settings.json` exists beside the binary, so
   the platform configuration directory is never reached and any `config.toml`
   there is inert.
-- A stray `copperpour.toml`, `konnect.toml` or `settings.json` in a working directory takes over the
-  entire configuration for that run.
+- A stray `copperpour.toml` or `settings.json` in a working directory takes over
+  the entire configuration for that run.
 
 Call **`get_installation_info`** to see which file configured the running
 process: its `configuration` block reports `source`

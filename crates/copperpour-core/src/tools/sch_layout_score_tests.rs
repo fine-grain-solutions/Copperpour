@@ -502,6 +502,39 @@ async fn clearer_elbows_improve_and_new_connections_are_not_layout_only() {
     );
 }
 
+#[tokio::test]
+async fn joining_pins_from_two_split_nets_reports_the_new_join() {
+    let handler = handler().await;
+    let input = Sheet::input("route_elbows_kicad10.kicad_sch");
+    let baseline = input.fork();
+    let joined = input.fork();
+    for args in [pins("R1", "2", "R2", "1"), pins("R4", "2", "R5", "1")] {
+        ok(&handler, &baseline, "connect_pins", args).await;
+    }
+    wire(&handler, &joined, &[[76.2, 63.5, 127.0, 63.5]]).await;
+    let result = compare(&handler, &baseline, &joined, &[]).await;
+    assert_verdict(&result, "blocked");
+    // KiCad 10.0.8 nets: R1.2 R2.1 and R4.2 R5.1 on the baseline; R2.1 R5.1
+    // on the candidate, with R1.2 and R4.2 unconnected.
+    let membership: Vec<_> = result["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reason| reason.as_str().unwrap())
+        .filter(|reason| !reason.contains(" would be renamed "))
+        .collect();
+    assert_eq!(
+        membership,
+        [
+            "the net of [R1 pin 2, R2 pin 1] would lose [R2 pin 1]",
+            "the net of [R2 pin 1] would gain [R5 pin 1]",
+            "the net of [R4 pin 2, R5 pin 1] would lose [R5 pin 1]",
+            "the net of [R5 pin 1] would gain [R2 pin 1]",
+        ],
+        "{result}"
+    );
+}
+
 fn assert_changed_pins(result: &Value, expected: &[&str]) {
     use std::collections::BTreeSet;
     let found: BTreeSet<_> = result["reasons"]
@@ -857,6 +890,43 @@ async fn a_sheet_port_rename_changes_the_pin_key_even_if_its_net_stays_the_same(
 }
 
 #[tokio::test]
+async fn reordered_sheet_ports_compare_as_unchanged() {
+    let handler = handler().await;
+    let before = Sheet::input("sheet_pin_edges/sheet_pin_edges.kicad_sch");
+    let after = Sheet::input("sheet_pin_edges/reordered_pins.kicad_sch");
+    assert_verdict(&compare(&handler, &before, &after, &[]).await, "unchanged");
+}
+
+#[tokio::test]
+async fn disconnecting_the_first_of_two_same_named_sheet_ports_blocks() {
+    let handler = handler().await;
+    let before = Sheet::input("sheet_pin_edges/duplicate_pins.kicad_sch");
+    let after = before.fork();
+    // The wire segment at the first port A, which joins it to port B.
+    let segment = "a2c85624-7f51-4ceb-b06b-99adfd0a5930";
+    ok(
+        &handler,
+        &after,
+        "batch_delete",
+        json!({"uuids": [segment]}),
+    )
+    .await;
+    let result = compare(&handler, &before, &after, &[]).await;
+    assert_verdict(&result, "blocked");
+    let pin = |name| format!("sheet 7cb7c270-62a3-4a00-84f5-50affff7004c pin {name}");
+    assert_eq!(
+        result["reasons"],
+        json!([format!(
+            "the net of [{}, {}] would lose [{}]",
+            pin("A"),
+            pin("B"),
+            pin("B")
+        )]),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn disconnecting_ch1_out_reports_the_lost_sheet_pin() {
     let handler = handler().await;
     let before = Sheet::input("multichannel_mixer.kicad_sch");
@@ -870,9 +940,6 @@ async fn disconnecting_ch1_out_reports_the_lost_sheet_pin() {
     .await;
     let result = compare(&handler, &before, &after, &[]).await;
     assert_verdict(&result, "blocked");
-    // Only the lost pin is compared: the baseline net list also names IC1
-    // pin 3 from the op-amp's unselected body style, which KiCad keeps on
-    // vbias.
     let [reason] = result["reasons"].as_array().unwrap().as_slice() else {
         panic!("expected exactly one reason: {result}");
     };
@@ -884,6 +951,23 @@ async fn disconnecting_ch1_out_reports_the_lost_sheet_pin() {
         Some("[sheet 8b945230-5f99-4834-98ec-44a11b86c8e7 pin OUT]"),
         "{result}"
     );
+}
+
+#[tokio::test]
+async fn disconnecting_ic1_pin_2_names_no_pin_of_the_unselected_body_style() {
+    let handler = handler().await;
+    let before = Sheet::input("multichannel_mixer.kicad_sch");
+    let after = before.fork();
+    // The wire from (140.97, 71.12) to IC1 pin 2 at (144.78, 71.12).
+    let wire = json!({"uuids": ["22a8e13e-f595-4367-9b3f-55f28e13fc7a"]});
+    ok(&handler, &after, "batch_delete", wire).await;
+    let result = compare(&handler, &before, &after, &[]).await;
+    assert_verdict(&result, "blocked");
+    // KiCad 10.0.8 moves IC1.2 off /CH1/OUT and keeps IC1.3 on vbias: the
+    // op-amp's unselected De Morgan style draws pin 3 where pin 2 is.
+    let reasons = reasons(&result);
+    assert!(reasons.contains("would lose [IC1 pin 2]"), "{result}");
+    assert!(!reasons.contains("IC1 pin 3"), "{result}");
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use super::footprints::{
 };
 use super::live_board::{
     board_footprint_from_instance, board_symbol_path, field_text, footprint_shapes,
-    not_carried_by_kiid, zone_net, NotCarried, ZoneNet,
+    not_carried_by_kiid, references_with_open_polygons, zone_net, NotCarried, ZoneNet,
 };
 use super::netlist::{apply_saved_symbol_flags, normalize_symbol_path, parse_exported_netlist};
 use super::plan::{
@@ -80,6 +80,13 @@ fn unit(name: &str, pin_numbers: &[&str]) -> SymbolUnit {
     SymbolUnit {
         name: name.to_string(),
         pin_numbers: pin_numbers.iter().map(|pin| pin.to_string()).collect(),
+    }
+}
+
+fn pad_pin(pin_function: &str, pin_type: &str) -> PadPin {
+    PadPin {
+        pin_function: pin_function.to_string(),
+        pin_type: pin_type.to_string(),
     }
 }
 
@@ -153,6 +160,7 @@ fn resistor(reference: &str, symbol_path: &str) -> DesignComponent {
             ("1".to_string(), "VCC".to_string()),
             ("2".to_string(), "GND".to_string()),
         ]),
+        pad_pins: BTreeMap::new(),
         unconnected_pins: BTreeSet::new(),
         fields: Vec::new(),
         sheet: SymbolSheet::default(),
@@ -171,6 +179,7 @@ fn board_resistor(reference: &str, symbol_path: Option<&str>) -> BoardFootprint 
             ("2".to_string(), "GND".to_string()),
         ]),
         pad_numbers: BTreeSet::from(["1".to_string(), "2".to_string()]),
+        pad_pins: BTreeMap::new(),
         position: Point { x: 1.0, y: 2.0 },
         rotation: 0.0,
         layer: "F.Cu".to_string(),
@@ -486,6 +495,7 @@ fn updated_with(
         exclude_from_bom: false,
         pad_nets: board.pad_nets.clone(),
         unconnected_pins: BTreeSet::new(),
+        pad_pins: BTreeMap::new(),
         preserve: PreservedBoardState {
             position: board.position,
             rotation: board.rotation,
@@ -913,6 +923,7 @@ fn planned_add(reference: &str, footprint_id: &str, pads: &[&str]) -> PlannedCha
             .map(|pad| (pad.to_string(), format!("{reference}-{pad}")))
             .collect(),
         unconnected_pins: BTreeSet::new(),
+        pad_pins: BTreeMap::new(),
         position: Point { x: 0.0, y: 0.0 },
         fields: Vec::new(),
         sheet: SymbolSheet::default(),
@@ -1012,8 +1023,9 @@ struct ServedSync {
     zones: std::sync::Arc<std::sync::Mutex<Vec<prost_types::Any>>>,
     /// What `GetConnectedItems` answers, by the KIID asked about.
     connected: std::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<prost_types::Any>>>>,
-    /// The tracks the mock's board holds; unless `tracks_after_commit` is
-    /// set, its commit leaves their nets as they were (#1224).
+    /// The tracks and arcs the mock's board holds; unless
+    /// `tracks_after_commit` is set, its commit leaves their nets as they
+    /// were (#1224).
     tracks: std::sync::Arc<std::sync::Mutex<Vec<prost_types::Any>>>,
     /// The tracks the mock lists once a commit has ended, when set: those
     /// KiCad's commit moved with a pad (#1224).
@@ -1145,6 +1157,9 @@ enum Readback {
     /// What was sent without its symbol units, as KiCad before 10.0.8
     /// reads it (#682).
     WithoutSymbolUnits,
+    /// What was sent without its pads' pins: the board the sync built
+    /// before #895.
+    WithoutPadPins,
     /// What was sent with the footprint's own zone connection inherited.
     WithoutZoneConnection,
     /// What was sent without the footprint's rule areas (#1244).
@@ -1402,6 +1417,7 @@ impl ServedSync {
                     let vias = kiapi::common::types::KiCadObjectType::KotPcbVia as i32;
                     let tables = kiapi::common::types::KiCadObjectType::KotPcbTable as i32;
                     let traces = kiapi::common::types::KiCadObjectType::KotPcbTrace as i32;
+                    let arcs = kiapi::common::types::KiCadObjectType::KotPcbArc as i32;
                     let after_publish = committed.load(std::sync::atomic::Ordering::SeqCst);
                     let single_via_read = (request.types == [vias] && after_publish).then(|| {
                         via_reads_after_commit.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -1518,12 +1534,22 @@ impl ServedSync {
                                 "kiapi.board.types.Track",
                             )]
                         }
-                        _ if request.types == [traces] => match &*tracks_moved.lock().unwrap() {
-                            Some(tracks) if committed.load(std::sync::atomic::Ordering::SeqCst) => {
-                                tracks.clone()
-                            }
-                            _ => held_tracks.lock().unwrap().clone(),
-                        },
+                        // The tracks and arcs held, by the type asked for.
+                        _ if request.types == [traces] || request.types == [arcs] => {
+                            let listed = match &*tracks_moved.lock().unwrap() {
+                                Some(tracks)
+                                    if committed.load(std::sync::atomic::Ordering::SeqCst) =>
+                                {
+                                    tracks.clone()
+                                }
+                                _ => held_tracks.lock().unwrap().clone(),
+                            };
+                            let arc = request.types == [arcs];
+                            listed
+                                .into_iter()
+                                .filter(|item| item.type_url.ends_with(".Arc") == arc)
+                                .collect()
+                        }
                         _ if request.types.contains(&tables) => held_tables
                             .iter()
                             .map(|(kiid, _)| {
@@ -1629,9 +1655,18 @@ impl ServedSync {
                                         )) == kiid
                                     },
                                 );
-                            let held_track = tracks_measured.lock().unwrap().iter().any(|track| {
-                                kiapi::board::types::Track::decode(track.value.as_slice())
-                                    .is_ok_and(|track| track.id.is_some_and(|id| id.value == kiid))
+                            let held_track = tracks_measured.lock().unwrap().iter().any(|item| {
+                                let bytes = item.value.as_slice();
+                                let id = if item.type_url.ends_with(".Arc") {
+                                    kiapi::board::types::Arc::decode(bytes)
+                                        .ok()
+                                        .and_then(|arc| arc.id)
+                                } else {
+                                    kiapi::board::types::Track::decode(bytes)
+                                        .ok()
+                                        .and_then(|track| track.id)
+                                };
+                                id.is_some_and(|id| id.value == kiid)
                             });
                             assert!(
                                 held_via
@@ -1747,10 +1782,29 @@ impl ServedSync {
                         kiapi::board::commands::GetConnectedItems::decode(command.value.as_slice())
                             .expect("GetConnectedItems request");
                     let connected = connected_items.lock().unwrap();
+                    // Only the requested types, as KiCad filters them.
+                    let requested = request
+                        .types
+                        .iter()
+                        .map(|kind| {
+                            use kiapi::common::types::KiCadObjectType as Kind;
+                            match Kind::try_from(*kind) {
+                                Ok(Kind::KotPcbTrace) => "Track",
+                                Ok(Kind::KotPcbArc) => "Arc",
+                                Ok(Kind::KotPcbVia) => "Via",
+                                Ok(Kind::KotPcbZone) => "Zone",
+                                Ok(Kind::KotPcbPad) => "Pad",
+                                other => panic!("unexpected GetConnectedItems type {other:?}"),
+                            }
+                        })
+                        .collect::<Vec<_>>();
                     let items = request
                         .items
                         .iter()
                         .flat_map(|id| connected.get(&id.value).cloned().unwrap_or_default())
+                        .filter(|item| {
+                            requested.contains(&item.type_url.rsplit('.').next().unwrap())
+                        })
                         .collect();
                     return Some(copperpour_ipc::builders::pack_any(
                         &kiapi::common::commands::GetItemsResponse {
@@ -2188,7 +2242,7 @@ fn replacement_readback(
             assert!(pad
                 .symbol_pin
                 .take()
-                .is_some_and(|pin| !pin.name.is_empty()));
+                .is_some_and(|pin| !pin.name.is_empty() || pin.r#type != 0 || pin.no_connect));
             item.value = pad.encode_to_vec();
         }
         Some(SyncReplyFault::ReplacementWithoutSymbolUnits) => {
@@ -2336,6 +2390,7 @@ fn read_back(item: &prost_types::Any, readback: Readback) -> prost_types::Any {
             footprint.symbol_units.clear();
             copperpour_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
         }
+        Readback::WithoutPadPins => with_pad_pins(item.clone(), &PadPin::default()),
         Readback::WithoutLibraryFields => {
             use copperpour_ipc::gen::kiapi::board::types::BoardLayer;
             let mut footprint =
@@ -2991,17 +3046,58 @@ async fn served_children(footprints: Vec<prost_types::Any>) -> ServedSync {
 }
 
 /// KiCad holding the captured R1 at `value` under `kiid`, a KIID of
-/// [`FOOTPRINT_CHILDREN`], with the sheet name and units KiCad's Update
-/// PCB gives it (#237, #682).
+/// [`FOOTPRINT_CHILDREN`], with the sheet name, units and pad pins KiCad's
+/// Update PCB gives it (#237, #682, #895).
 async fn served_r1(kiid: &str, value: &str) -> ServedSync {
-    served_children(vec![with_r1_units(captured_resistor(
+    served_children(vec![with_r1_pins(with_r1_units(captured_resistor(
         kiid,
         "R1",
         "symbol-uuid",
         value,
         "/Power/",
-    ))])
+    )))])
     .await
+}
+
+/// `item`, a footprint, its pads with the pins [`ONE_RESISTOR`]'s R1 has
+/// (#895).
+fn with_r1_pins(item: prost_types::Any) -> prost_types::Any {
+    with_pad_pins(item, &pad_pin("", "passive"))
+}
+
+/// `item`, a footprint, with `pin` on each of its pads.
+fn with_pad_pins(item: prost_types::Any, pin: &PadPin) -> prost_types::Any {
+    use copperpour_ipc::gen::kiapi::board::types::{FootprintInstance, Pad};
+
+    let mut footprint = FootprintInstance::decode(item.value.as_slice()).unwrap();
+    for child in &mut footprint.definition.as_mut().unwrap().items {
+        if copperpour_ipc::builders::any_is(child, "kiapi.board.types.Pad") {
+            let mut pad = Pad::decode(child.value.as_slice()).unwrap();
+            pad.symbol_pin = Some(pin.symbol_pin());
+            *child = copperpour_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+        }
+    }
+    copperpour_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+}
+
+/// The pin of each pad of `footprint`, by number.
+fn held_pad_pins(
+    footprint: &copperpour_ipc::gen::kiapi::board::types::FootprintInstance,
+) -> BTreeMap<String, PadPin> {
+    use copperpour_ipc::gen::kiapi::board::types::Pad;
+
+    footprint
+        .definition
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|child| copperpour_ipc::builders::any_is(child, "kiapi.board.types.Pad"))
+        .map(|child| {
+            let pad = Pad::decode(child.value.as_slice()).unwrap();
+            (pad.number, PadPin::of(pad.symbol_pin.as_ref()))
+        })
+        .collect()
 }
 
 /// `item`, a footprint, with the units [`ONE_RESISTOR`]'s R1 has (#682).

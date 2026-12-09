@@ -72,6 +72,7 @@ pub(crate) mod pcb_copper_check;
 pub mod pcb_export;
 mod pcb_fastener_keepouts;
 pub(crate) mod pcb_footprint_update;
+mod pcb_item_query;
 mod pcb_item_transform;
 pub mod pcb_routing;
 mod pcb_routing_items;
@@ -80,6 +81,7 @@ pub(crate) mod pcb_sync;
 mod pcb_teardrops;
 pub(crate) mod pcb_text;
 mod pcb_via_positions;
+mod pcb_zone_stitching;
 mod placed_footprint_models;
 pub mod placement;
 pub mod project;
@@ -136,6 +138,8 @@ mod solder_margins;
 #[cfg(test)]
 mod stub_obstacle_tests;
 pub mod svg_import;
+#[cfg(test)]
+mod svg_import_served_tests;
 pub(crate) mod symbol_copy;
 pub(crate) mod symbol_derive;
 mod symbol_fields;
@@ -2537,9 +2541,14 @@ fn changed_after_read(path: &std::path::Path, what: &str, operation: &str) -> Ca
 }
 
 /// Replace `path` with `next` only while it still holds `read`, the text the
-/// change was built from. A file another program saved in between is refused
-/// as `conflict` and left as that program left it; a failed readback after
-/// the replacement is an uncertain outcome. `what` names the file in
+/// change was built from. A save by another program that is visible at the
+/// writer's final revision check is refused as `conflict` and left as that
+/// program left it; a writer that ignores the document lock can still save
+/// between that check and the rename (DEV.md). With something to write, a
+/// symbolic link or another non-regular entry at `path` is refused as
+/// `invalid_write_target`, since the rename would replace the link, not the
+/// file it names (#1238, #1319). A failure after the rename, a directory sync
+/// or the readback, is an uncertain outcome. `what` names the file in
 /// messages, such as "board". `None` once the change is written and read back.
 pub(crate) fn replace_if_unchanged(
     path: &std::path::Path,
@@ -2548,24 +2557,33 @@ pub(crate) fn replace_if_unchanged(
     read: &str,
     next: String,
 ) -> anyhow::Result<Option<CallToolResult>> {
+    use copperpour_sexp::SexpError;
     #[cfg(test)]
     write_hook::run(path);
-    // Compare under the writer's lock. A changed file is handed back as it
-    // is, and the writer does not rewrite an unchanged result.
-    let written = match copperpour_sexp::transact_atomic(path, move |current| {
-        Ok(if current == read {
-            (next, true)
-        } else {
-            (current.to_owned(), false)
-        })
-    }) {
-        // Removed or renamed since the read: changed, and nothing was written.
-        Err(copperpour_sexp::SexpError::Io(error))
-            if error.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(false)
+    let written = if next == read {
+        // Nothing to write: only say whether the file still holds `read`.
+        match copperpour_sexp::read_consistent(path) {
+            Ok(current) => Ok(current == read),
+            // Removed or renamed since the read: changed.
+            Err(SexpError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
-        other => other,
+    } else {
+        // The writer compares under its lock, and again after staging, right
+        // before the rename, so a save in between wins as `Conflict`; a
+        // missing file is one too. A failure after the rename is
+        // `ReadbackMismatch`, so a missing file or folder reported otherwise
+        // (the lock or the scratch file in a folder removed since the read)
+        // came before anything was written: changed as well.
+        match copperpour_sexp::write_atomic_if_unchanged(path, read, &next) {
+            Ok(()) => Ok(true),
+            Err(SexpError::Conflict { .. }) => Ok(false),
+            Err(SexpError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error @ SexpError::NonRegularWriteTarget { .. }) => {
+                return Ok(non_regular_write_refusal(&error, operation));
+            }
+            Err(error) => Err(error),
+        }
     };
     replace_outcome(path, what, operation, written)
 }
@@ -4089,7 +4107,12 @@ pub fn lib_symbol_not_found_error(
     let library = lib_id.split(':').next().unwrap_or(lib_id);
     let mut message =
         format!("Could not resolve or prepare library symbol '{lib_id}' from library '{library}'.");
-    if !copperpour_schematic_editor::library::library_exists(library, src) {
+    let exists = copperpour_schematic_editor::library::library_exists(library, src);
+    if let Some(reason) = src.unavailable(library).filter(|_| !exists) {
+        // KiCad would not use it either: placing it anyway leaves a symbol
+        // that ERC reports as lib_symbol_issues (#918).
+        message.push_str(&format!(" Library '{library}' is {reason}."));
+    } else if !exists {
         message.push_str(&format!(
             " Check the project or global sym-lib-table and the installed \
              '{library}.kicad_symdir'/'{library}.kicad_sym'. Register the library with \
@@ -4112,7 +4135,12 @@ pub(crate) fn lib_symbol_not_found_message(
     src: &dyn copperpour_schematic_editor::library::SymbolLibrarySource,
 ) -> String {
     let library = lib_id.split(':').next().unwrap_or(lib_id);
-    let mut msg = if !copperpour_schematic_editor::library::library_exists(library, src) {
+    let exists = copperpour_schematic_editor::library::library_exists(library, src);
+    let mut msg = if let Some(reason) = src.unavailable(library).filter(|_| !exists) {
+        // KiCad would not use it either: placing it anyway leaves a symbol
+        // that ERC reports as lib_symbol_issues (#918).
+        format!("Library '{library}' (lib_id '{lib_id}') is {reason}.")
+    } else if !exists {
         // Naming only KICAD10_SYMBOL_DIR misleads when the library *is*
         // registered — the tables are the primary source.
         format!(

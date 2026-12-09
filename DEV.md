@@ -57,14 +57,14 @@ no item CRUD.
   Recheck the target type and exact bytes before rename. Writers that ignore
   the lock can still save between the final check and rename.
 - Locks live in `COPPERPOUR_STATE_DIR/locks` when that absolute override is set, else
-  the platform local-data dir (`konnect/locks`). Reads never create files in the project.
+  the platform local-data dir (`copperpour/locks`). Reads never create files in the
+  project.
 - Writes refuse while KiCad's `~<name>.kicad_sch.lck` exists. It records only user and
   host, so staleness is unprovable: valid, foreign, empty and malformed locks all fail
   closed. Checked before the journal is created and again at the final write.
 - Multi-file changes use project-local `.copperpour-transaction-*.json` write-ahead
   journals holding full before/after images. Unix creates them with mode `0600`.
-  On other platforms, keep the project directory private. Recovery also accepts
-  `.konnect-transaction-*.json` journals.
+  On other platforms, keep the project directory private.
   `FileTransition::guard` locks and checks a dependency without rewriting it.
   Equal before and after images let recovery detect divergence and stop.
   Resolve a pending journal before replanning a guarded commit.
@@ -98,7 +98,7 @@ PCB tools that can read either source use `tools/board_source.rs` for
 `board_source = auto | live | saved`. The default is `auto`.
 It reports per-domain `sources` and `source_evidence`, including whether the
 result excludes unsaved editor state. Readers and the write gates in
-`tools/pcb_board.rs` share `tools/live_board.rs` for document identity.
+`tools/pcb_board/write_gate.rs` share `tools/live_board.rs` for document identity.
 A board this process saw KiCad hold is never treated as safely absent later,
 however KiCad stops answering.
 

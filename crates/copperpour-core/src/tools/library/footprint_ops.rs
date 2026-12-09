@@ -6,6 +6,7 @@ use crate::mcp::protocol::CallToolResult;
 use crate::tools::footprint_kicad10;
 use crate::tools::solder_margins;
 use crate::tools::{get_path, require_array, require_str, ToolContext};
+use copperpour_ipc::builders::mm_to_nm;
 use copperpour_sexp::bounds::{pad_bbox, Bbox};
 use copperpour_sexp::parser::{parse_sexp, SexpNode};
 use copperpour_sexp::writer::{
@@ -577,15 +578,17 @@ pub(crate) enum CourtyardSides {
 
 pub(crate) async fn handle_create_footprint(
     args: &serde_json::Value,
-    ctx: &ToolContext,
+    _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    create_footprint(args, ctx, CourtyardSides::AllPads).await
+    create_footprint_with_source(args, CourtyardSides::AllPads, None).await
 }
 
-pub(crate) async fn create_footprint(
+/// Create a footprint with the given courtyard rule. When `verified_source`
+/// is given, it receives the text written once the write is verified.
+pub(in crate::tools) async fn create_footprint_with_source(
     args: &serde_json::Value,
-    _ctx: &ToolContext,
     courtyard_sides: CourtyardSides,
+    verified_source: Option<&mut String>,
 ) -> anyhow::Result<CallToolResult> {
     let output = get_path(args, "output")?;
     // Both are schema-required. Defaulting them meant a call with neither
@@ -875,7 +878,7 @@ pub(crate) async fn create_footprint(
         text.push(' ');
         text.push_str(&graphic.sexp(&footprint_kicad10::new_uuid()));
     }
-    let nm = footprint_kicad10::nanometres;
+    let nm = mm_to_nm;
     pads.sort_by(|a, b| {
         let (pa, pb) = (&a.geometry, &b.geometry);
         footprint_kicad10::str_num_cmp(&pa.number, &pb.number)
@@ -894,6 +897,7 @@ pub(crate) async fn create_footprint(
     text.push_str(&model_sexp);
     text.push(')');
     let content = copperpour_sexp::prettify(&text);
+    let expected_source = verified_source.as_ref().map(|_| content.clone());
 
     // Ensure parent directory exists
     if let Some(parent) = output.parent() {
@@ -909,6 +913,9 @@ pub(crate) async fn create_footprint(
         return Ok(refusal);
     }
 
+    if let (Some(verified_source), Some(expected_source)) = (verified_source, expected_source) {
+        *verified_source = expected_source;
+    }
     let mut response = json!({
         "success": true,
         "footprint": name,

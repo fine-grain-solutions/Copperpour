@@ -27,9 +27,8 @@ mod symbol_info_pins_tests;
 #[cfg(test)]
 mod symbol_tests;
 
-// The EasyEDA importer, behind `jlcpcb`, is the only other caller.
 #[cfg(feature = "jlcpcb")]
-pub(crate) use footprint_ops::{create_footprint, CourtyardSides};
+pub(super) use footprint_ops::{create_footprint_with_source, CourtyardSides};
 pub(crate) use footprint_ops::{handle_create_footprint, skip_sexp_token, PadFabricationProperty};
 use footprint_ops::{handle_edit_footprint_pad, PAD_LAYER_NAMES};
 pub(crate) use lib_tables::{
@@ -664,13 +663,14 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "search_symbols",
-            "Search for symbols across all registered libraries by name or keyword.",
+            "Search for symbols across all registered libraries by name or keyword: the project's \
+             symbol libraries first, then the global ones.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search string (partial name or keyword match)" },
                     "limit": { "type": "integer", "minimum": 0, "description": "Maximum matches to display (0 for existence only). count/shown are returned matches; truncated means another match was found, not a full catalogue total.", "default": 50 },
-                    "project_dir": { "type": "string", "description": "Project directory whose sym-lib-table is also searched. Defaults to the configured project_dir." }
+                    "project_dir": { "type": "string", "description": "Project directory whose sym-lib-table is also searched, before the global one. Defaults to the configured project_dir." }
                 },
                 "required": ["query"]
             }),
@@ -707,12 +707,14 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "search_footprints",
-            "Search for footprints across all registered libraries by name or keyword.",
+            "Search for footprints across all registered libraries by name or keyword: the \
+             project's footprint libraries first, then the global ones.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search string (partial name or keyword)" },
-                    "limit": { "type": "integer", "minimum": 0, "description": "Maximum matches to display (0 for existence only). count/shown are returned matches; truncated means another match was found, not a full catalogue total.", "default": 50 }
+                    "limit": { "type": "integer", "minimum": 0, "description": "Maximum matches to display (0 for existence only). count/shown are returned matches; truncated means another match was found, not a full catalogue total.", "default": 50 },
+                    "project_dir": { "type": "string", "description": "Project directory whose fp-lib-table is also searched, before the global one. Defaults to the configured project_dir." }
                 },
                 "required": ["query"]
             }),
